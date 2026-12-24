@@ -18,9 +18,13 @@ export function observationRevision(observation: StoredObservation): string {
 }
 
 export function needsCompression(observation: StoredObservation): boolean {
-  return "title" in observation
-    ? observation.compression?.status === "pending" || observation.compression?.status === "failed"
-    : typeof observation.hookType === "string" && Boolean(observation.hookType);
+  if ("title" in observation) {
+    const compression = observation.compression;
+    // Timed-out observations stay synthetic instead of being retried forever.
+    return compression?.status === "pending" ||
+      (compression?.status === "failed" && compression?.error !== "compression_timeout");
+  }
+  return typeof observation.hookType === "string" && Boolean(observation.hookType);
 }
 
 export function compressionRaw(observation: StoredObservation): RawObservation | null {
