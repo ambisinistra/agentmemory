@@ -1,5 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { homedir } from "node:os";
 import pc from "picocolors";
 import type {
@@ -641,8 +641,48 @@ export function isConsolidationEnabled(): boolean {
 // richer LLM-generated summaries can set AGENTMEMORY_AUTO_COMPRESS=true in
 // ~/.agentmemory/.env — but should expect their Claude API token usage to
 // climb proportionally with session tool-use frequency.
+const AUTO_COMPRESS_OVERRIDE_FILE = join(homedir(), ".agentmemory", "auto-compress.override");
+let autoCompressOverride: boolean | null | undefined;
+
+function readAutoCompressOverride(): boolean | null {
+  if (autoCompressOverride !== undefined) return autoCompressOverride;
+  autoCompressOverride = null;
+  try {
+    const raw = readFileSync(AUTO_COMPRESS_OVERRIDE_FILE, "utf-8").trim().toLowerCase();
+    if (raw === "true" || raw === "1") autoCompressOverride = true;
+    else if (raw === "false" || raw === "0") autoCompressOverride = false;
+  } catch {
+    // No override file: fall back to AGENTMEMORY_AUTO_COMPRESS from env.
+  }
+  return autoCompressOverride;
+}
+
 export function isAutoCompressEnabled(): boolean {
+  const override = readAutoCompressOverride();
+  if (override !== null) return override;
   return getMergedEnv()["AGENTMEMORY_AUTO_COMPRESS"] === "true";
+}
+
+// Runtime override for the GUI toggle: persisted so it survives a restart,
+// updated in memory so an enabled worker reacts without restarting.
+export function setAutoCompressEnabled(enabled: boolean): boolean {
+  const value = Boolean(enabled);
+  mkdirSync(dirname(AUTO_COMPRESS_OVERRIDE_FILE), { recursive: true });
+  const staging = `${AUTO_COMPRESS_OVERRIDE_FILE}.${process.pid}.tmp`;
+  writeFileSync(staging, value ? "true\n" : "false\n", { encoding: "utf-8", mode: 0o600 });
+  try {
+    chmodSync(staging, 0o600);
+    renameSync(staging, AUTO_COMPRESS_OVERRIDE_FILE);
+  } catch (error) {
+    try {
+      unlinkSync(staging);
+    } catch {
+      // Best-effort cleanup of the staging file.
+    }
+    throw error;
+  }
+  autoCompressOverride = value;
+  return value;
 }
 
 // Hook-level context injection into Claude Code's conversation is OFF by

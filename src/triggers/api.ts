@@ -1109,6 +1109,14 @@ export function registerApiTriggers(
       api_path: "/agentmemory/compression/retry",
     },
   });
+  sdk.registerTrigger({
+    type: "http",
+    function_id: "api::compression-enabled",
+    config: {
+      http_method: "POST",
+      api_path: "/agentmemory/compression/enabled",
+    },
+  });
 
   sdk.registerFunction("api::compress-file", 
     async (req: HttpRequest<{ filePath: string }>): Promise<Response> => {

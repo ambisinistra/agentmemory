@@ -2,6 +2,7 @@ import type { IIIClient } from "iii-sdk";
 import type { HttpRequest } from "@iii-dev/helpers/http";
 import { checkAuth } from "./api.js";
 import { parseCompressionScope } from "../functions/compression-recovery.js";
+import { setAutoCompressEnabled } from "../config.js";
 
 export function registerCompressionApi(sdk: IIIClient, secret?: string): void {
   const handler = (retry: boolean) => async (req: HttpRequest) => {
@@ -21,4 +22,26 @@ export function registerCompressionApi(sdk: IIIClient, secret?: string): void {
   };
   sdk.registerFunction("api::compression-status", handler(false));
   sdk.registerFunction("api::compression-retry", handler(true));
+  sdk.registerFunction("api::compression-enabled", async (req: HttpRequest<{ enabled?: unknown }>) => {
+    const rejected = checkAuth(req, secret);
+    if (rejected) return rejected;
+    if (req.method && req.method.toUpperCase() !== "POST") {
+      return { status_code: 405, body: { error: "method_not_allowed" } };
+    }
+    const enabled = (req.body as { enabled?: unknown } | undefined)?.enabled;
+    if (typeof enabled !== "boolean") {
+      return { status_code: 400, body: { error: "enabled must be a boolean" } };
+    }
+    try {
+      return {
+        status_code: 200,
+        body: { enabled: setAutoCompressEnabled(enabled), flag: "AGENTMEMORY_AUTO_COMPRESS" },
+      };
+    } catch (error) {
+      return {
+        status_code: 500,
+        body: { error: error instanceof Error ? error.message : "failed_to_persist_override" },
+      };
+    }
+  });
 }
