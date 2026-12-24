@@ -243,7 +243,7 @@ export function startComposeDaemon(runtime: ComposeRuntime): { child: ChildProce
   const project = writeWorkerCompose({ ...runtime, envFile: runtime.envFile });
   const logFile = runtime.logFile;
   mkdirSync(dirname(logFile), { recursive: true, mode: 0o700 });
-  chmodSync(dirname(logFile), 0o700);
+  chmodSync(dirname(logFile), 0o750);
   const fd = openSync(logFile, "a", 0o600);
   const logStartOffset = fstatSync(fd).size;
   writeFileSync(fd, `\n[${new Date().toISOString()}] Starting Worker Compose\n`);
