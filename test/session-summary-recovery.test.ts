@@ -11,6 +11,7 @@ import { registerEventTriggers } from "../src/triggers/events.js";
 import { getSearchIndex, setEmbeddingProvider, setVectorIndex } from "../src/functions/search.js";
 import { KV } from "../src/state/schema.js";
 import { requestSummaryRefresh } from "../src/functions/summary-state.js";
+import { pendingCompression } from "../src/functions/compression-state.js";
 import type { MemoryProvider } from "../src/types.js";
 
 vi.mock("../src/logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
@@ -209,7 +210,7 @@ describe("session summary recovery", () => {
     r.close();
   });
 
-  it("backs off compression failures and recovers retained source later", async () => {
+  it("publishes the summary over a failed compression and leaves recovery to an explicit retry", async () => {
     const model = provider(); model.compress = vi.fn(async () => "invalid");
     const r = rig(model);
     vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", "true");
@@ -219,15 +220,16 @@ describe("session summary recovery", () => {
     await r.call("mem::session-finalize", { now: Date.now() });
     await r.flush();
     const calls = vi.mocked(model.compress).mock.calls.length;
-    expect(await r.kv.get(KV.summaryRepairs, "summary-session")).toMatchObject({ lastError: "compression_pending", attempts: 1 });
-    await r.call("mem::session-finalize", { now: Date.now() }); await r.flush();
+    expect(await r.kv.get(KV.summaryRepairs, "summary-session")).toBeNull();
+    expect((await r.sessions()).body.sessions[0].summary.title).toBe("Original investigation");
+    await r.call("mem::session-finalize", { now: Date.now() + 600_000 }); await r.flush();
     expect(model.compress).toHaveBeenCalledTimes(calls);
     model.compress = vi.fn(async () => finalCompression);
-    for (let i = 0; i < 3; i++) {
-      await r.call("mem::session-finalize", { now: Date.now() + 600_000 }); await r.flush();
-    }
-    expect((await r.sessions()).body.sessions[0].summary.narrative).toContain("final cobalt fix passed verification");
-    expect(await r.kv.get(KV.summaryRepairs, "summary-session")).toBeNull();
+    expect(await r.call("mem::compression-retry", { sessionId: "summary-session", limit: 1 }))
+      .toMatchObject({ success: true, attempted: 1, recovered: 1, failed: 0 });
+    expect(model.compress).toHaveBeenCalledOnce();
+    const [row] = await r.kv.list(KV.observations("summary-session"));
+    expect(row.compression).toMatchObject({ status: "complete" });
     r.close();
   });
 
@@ -271,7 +273,7 @@ describe("session summary recovery", () => {
     }
   });
 
-  it("retains actionable source-unavailable state with slow retries", async () => {
+  it("does not block summary on a source-unavailable failure and reports it as non-retryable", async () => {
     const r = rig();
     await r.observe("missing-source-event-0001", "Original investigation");
     const [row] = await r.kv.list(KV.observations("summary-session"));
@@ -280,10 +282,11 @@ describe("session summary recovery", () => {
       compression: { status: "failed", attempts: 1, error: "source_unavailable" } });
     await r.call("test::close-session", { sessionId: "summary-session" });
     await r.call("mem::session-finalize", { now: Date.now() }); await r.flush();
-    const queued = await r.kv.get(KV.summaryRepairs, "summary-session");
-    expect(queued).toMatchObject({ lastError: "source_unavailable" });
-    expect(queued.dueAt).toBeGreaterThan(Date.now() + 3_500_000);
+    expect(await r.kv.get(KV.summaryRepairs, "summary-session")).toBeNull();
+    expect(r.model.summarize).toHaveBeenCalledOnce();
     expect(r.model.compress).not.toHaveBeenCalled();
+    expect(await r.call("mem::compression-retry", { sessionId: "summary-session", limit: 10 }))
+      .toMatchObject({ success: true, attempted: 0, items: [{ observationId: row.id, retryable: false, error: "source_unavailable" }] });
     r.close();
   });
 
@@ -499,7 +502,7 @@ describe("session summary recovery", () => {
   });
 });
 
-describe("automatic compression opt-in during summary recovery", () => {
+describe("automatic compression during summary recovery", () => {
   async function failedCapture() {
     const model = provider();
     model.compress = vi.fn(async () => "invalid");
@@ -517,26 +520,32 @@ describe("automatic compression opt-in during summary recovery", () => {
     return { r, row };
   }
 
-  it.each(["false", undefined])("retains pending work without automatic compression when opt-in is %s", async (flag) => {
+  async function pendingRow(row: any) {
+    return { ...row, compression: pendingCompression(0) };
+  }
+
+  it("summarizes a failed observation without retrying it in the automatic loop", async () => {
     const { r, row } = await failedCapture();
     try {
-      const intent = await r.kv.get(KV.summaryRepairs, "summary-session");
-      vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", flag);
+      vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", "true");
       await r.call("mem::summary-recover", { now: Date.now() + 600_000 });
       await r.flush();
       expect(r.model.compress).not.toHaveBeenCalled();
-      expect(r.model.summarize).not.toHaveBeenCalled();
       expect(r.sdk.trigger.mock.calls.some(([input]) => input.function_id === "mem::compression-retry")).toBe(false);
-      expect(await r.kv.list(KV.observations("summary-session"))).toEqual([row]);
-      expect(await r.kv.get(KV.summaryRepairs, "summary-session")).toMatchObject({
-        token: intent.token, lastError: "compression_pending", attempts: 1,
+      expect(r.model.summarize).toHaveBeenCalledOnce();
+      expect(await r.kv.get(KV.observations("summary-session"), row.id)).toMatchObject({
+        id: row.id, source: row.source, compression: { status: "failed" },
       });
+      expect(await r.kv.get(KV.summaryRepairs, "summary-session")).toBeNull();
     } finally { r.close(); }
   });
 
-  it("recovers retained work when automatic compression is enabled", async () => {
+  it("recovers pending work when automatic compression is enabled", async () => {
     const { r, row } = await failedCapture();
     try {
+      const pending = await pendingRow(row);
+      await r.kv.set(KV.observations("summary-session"), row.id, pending);
+      r.sdk.trigger.mockClear();
       vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", "true");
       await r.call("mem::summary-recover", { now: Date.now() + 600_000 });
       await r.flush();
@@ -549,15 +558,36 @@ describe("automatic compression opt-in during summary recovery", () => {
     } finally { r.close(); }
   });
 
+  it.each(["false", undefined])("retains pending work without automatic compression when opt-in is %s", async (flag) => {
+    const { r, row } = await failedCapture();
+    try {
+      const pending = await pendingRow(row);
+      await r.kv.set(KV.observations("summary-session"), row.id, pending);
+      const intent = await r.kv.get(KV.summaryRepairs, "summary-session");
+      vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", flag);
+      await r.call("mem::summary-recover", { now: Date.now() + 600_000 });
+      await r.flush();
+      expect(r.model.compress).not.toHaveBeenCalled();
+      expect(r.model.summarize).not.toHaveBeenCalled();
+      expect(r.sdk.trigger.mock.calls.some(([input]) => input.function_id === "mem::compression-retry")).toBe(false);
+      expect(await r.kv.list(KV.observations("summary-session"))).toEqual([pending]);
+      expect(await r.kv.get(KV.summaryRepairs, "summary-session")).toMatchObject({
+        token: intent.token, lastError: "compression_pending", attempts: 1,
+      });
+    } finally { r.close(); }
+  });
+
   it("preserves disabled recovery across restart and resumes after re-enabling", async () => {
     const { r, row } = await failedCapture();
+    const pending = await pendingRow(row);
+    await r.kv.set(KV.observations("summary-session"), row.id, pending);
     r.close();
     const restarted = rig(r.model, r.kv.restart());
     try {
       await restarted.call("mem::summary-recover", { now: Date.now() + 600_000 });
       await restarted.flush();
       expect(restarted.model.compress).not.toHaveBeenCalled();
-      expect(await restarted.kv.list(KV.observations("summary-session"))).toEqual([row]);
+      expect(await restarted.kv.list(KV.observations("summary-session"))).toEqual([pending]);
       expect(await restarted.kv.get(KV.summaryRepairs, "summary-session")).not.toBeNull();
       vi.stubEnv("AGENTMEMORY_AUTO_COMPRESS", "true");
       await restarted.call("mem::summary-recover", { now: Date.now() + 3_600_000 });

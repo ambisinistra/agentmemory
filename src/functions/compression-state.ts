@@ -17,12 +17,17 @@ export function observationRevision(observation: StoredObservation): string {
   return fingerprintId("compression", stableStringify(observation));
 }
 
+// Only unfinished work is picked up by the automatic pipeline; failed rows keep
+// their source and stay reachable through an explicit retry.
+export function needsAutoCompression(observation: StoredObservation): boolean {
+  if ("title" in observation) return observation.compression?.status === "pending";
+  return typeof observation.hookType === "string" && Boolean(observation.hookType);
+}
+
 export function needsCompression(observation: StoredObservation): boolean {
   if ("title" in observation) {
-    const compression = observation.compression;
-    // Timed-out observations stay synthetic instead of being retried forever.
-    return compression?.status === "pending" ||
-      (compression?.status === "failed" && compression?.error !== "compression_timeout");
+    const status = observation.compression?.status;
+    return status === "pending" || status === "failed";
   }
   return typeof observation.hookType === "string" && Boolean(observation.hookType);
 }

@@ -6,7 +6,7 @@ import { withKeyedLock } from "../state/keyed-mutex.js";
 import { logger } from "../logger.js";
 import { isAutoCompressEnabled } from "../config.js";
 import { compressionInFlight } from "./compress.js";
-import { compressionRaw, needsCompression, type StoredObservation } from "./compression-state.js";
+import { compressionRaw, needsAutoCompression, type StoredObservation } from "./compression-state.js";
 import { getSummaryTriggerTimeoutMs, summaryCovers, summaryObservations } from "./summary-state.js";
 
 export const SUMMARY_RETRY_MS = 30_000;
@@ -36,18 +36,18 @@ export function registerSummaryRecoveryFunction(sdk: IIIClient, kv: StateKV, has
           delay = SUMMARY_RETRY_MAX_MS;
         } else {
           let observations = await kv.list<StoredObservation>(KV.observations(sessionId));
-          const pending = observations.filter(needsCompression);
+          const pending = observations.filter(needsAutoCompression);
           if (!pending.some((row) => compressionInFlight(kv, sessionId, row.id))) {
             if (pending.length && isAutoCompressEnabled()) {
               const retried = await sdk.trigger<Record<string, unknown>, CompressionRetryResult>({
                 function_id: "mem::compression-retry",
-                payload: { sessionId, limit: 1, ...(compressionCursor ? { cursor: compressionCursor } : {}) },
+                payload: { sessionId, limit: 1, pendingOnly: true, ...(compressionCursor ? { cursor: compressionCursor } : {}) },
               });
               compressionCursor = retried?.nextCursor;
               progress = (retried?.recovered ?? 0) > 0 || Boolean(compressionCursor && compressionCursor !== current.compressionCursor && !retried?.failed);
               observations = await kv.list<StoredObservation>(KV.observations(sessionId));
             }
-            const remaining = observations.filter(needsCompression);
+            const remaining = observations.filter(needsAutoCompression);
             if (remaining.length === 0) {
               const result = await sdk.trigger<{ sessionId: string }, { success?: boolean; incomplete?: boolean }>({
                 function_id: "mem::summarize", payload: { sessionId }, timeoutMs: getSummaryTriggerTimeoutMs(),
@@ -76,7 +76,7 @@ export function registerSummaryRecoveryFunction(sdk: IIIClient, kv: StateKV, has
           return;
         }
         const rows = await kv.list<StoredObservation>(KV.observations(sessionId));
-        if (session.id === sessionId && session.status !== "active" && !rows.some(needsCompression) &&
+        if (session.id === sessionId && session.status !== "active" && !rows.some(needsAutoCompression) &&
             (rows.length === 0 || summaryCovers(session, summaryObservations(rows as CompressedObservation[]),
               await kv.get<SessionSummary>(KV.summaries, sessionId)))) {
           await kv.delete(KV.summaryRepairs, sessionId);

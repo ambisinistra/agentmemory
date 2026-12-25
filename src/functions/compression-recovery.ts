@@ -3,7 +3,7 @@ import type { Session } from "../types.js";
 import type { StateKV } from "../state/kv.js";
 import { fingerprintId, KV } from "../state/schema.js";
 import { compressionInFlight, type CompressResult } from "./compress.js";
-import { compressionRaw, needsCompression, observationRevision, type StoredObservation } from "./compression-state.js";
+import { compressionRaw, needsAutoCompression, needsCompression, observationRevision, type StoredObservation } from "./compression-state.js";
 import { safeAudit } from "./audit.js";
 import { checkPayloadFrameSize } from "../state/frame-guard.js";
 
@@ -13,6 +13,7 @@ export interface CompressionScope {
   agentId?: string;
   limit: number;
   cursor?: string;
+  pendingOnly?: boolean;
 }
 
 const MAX_CURSOR_LENGTH = 32 * 1024;
@@ -21,10 +22,14 @@ type Cursor = { sessionId: string; observationId: string; hashed: boolean };
 export function parseCompressionScope(input: unknown): CompressionScope {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Expected an object");
   const data = input as Record<string, unknown>;
-  if (Object.keys(data).some((key) => !["sessionId", "project", "agentId", "limit", "cursor"].includes(key))) {
+  if (Object.keys(data).some((key) => !["sessionId", "project", "agentId", "limit", "cursor", "pendingOnly"].includes(key))) {
     throw new Error("Unknown compression option");
   }
   const scope: CompressionScope = { limit: 10 };
+  if (data.pendingOnly !== undefined) {
+    if (typeof data.pendingOnly !== "boolean") throw new Error("pendingOnly must be a boolean");
+    if (data.pendingOnly) scope.pendingOnly = true;
+  }
   for (const key of ["sessionId", "project", "agentId", "cursor"] as const) {
     const value = data[key];
     if (value === undefined || (key === "cursor" && value === "")) continue;
@@ -121,7 +126,7 @@ export function registerCompressionRecovery(sdk: IIIClient, kv: StateKV): void {
         if (after && session.id === after.sessionId && row.id <= after.observationId) continue;
         scannedObservations++;
         nextCursor = writeCursor(scope, session.id, row.id);
-        if (row.sessionId === session.id && needsCompression(row) &&
+        if (row.sessionId === session.id && (scope.pendingOnly ? needsAutoCompression(row) : needsCompression(row)) &&
             (!scope.agentId || (row.agentId ?? session.agentId) === scope.agentId)) {
           const source = compressionRaw(row);
           const metadata = row.compression;

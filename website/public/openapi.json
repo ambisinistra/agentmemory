@@ -1897,6 +1897,14 @@
             }
           },
           {
+            "name": "pendingOnly",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "project",
             "in": "query",
             "required": false,
@@ -2110,6 +2118,9 @@
                       "number",
                       "string"
                     ]
+                  },
+                  "pendingOnly": {
+                    "type": "boolean"
                   },
                   "project": {},
                   "sessionId": {}
